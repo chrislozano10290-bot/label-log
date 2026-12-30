@@ -787,7 +787,7 @@ function wireBodyLog(){
 
 /* ---------- Training ---------- */
 let TD = null, tSec = "strength", tDay = "", tLoading = false;
-const HR = {}, hrOpen = new Set();   // per-run heart-rate streams, keyed "date|miles"
+const HR = {};   // per-run heart-rate streams, keyed "date|miles"
 const DAY_ABBR = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
 function todayAbbr(){ return DAY_ABBR[new Date(curDate + "T12:00:00").getDay()]; }
 async function loadTraining(force){
@@ -805,17 +805,6 @@ function trainStyle(kind){
   if (kind === "mobility") return {c:"var(--acc2)", t:"Mobility"};
   return {c:"var(--acc)", t:"Lift"};
 }
-function hrBlock(key, avg){
-  const d = HR[key];
-  if (!d || d === "loading") return `<div class="muted small">Loading heart rate…</div>`;
-  if (d.error) return `<div class="muted small">${d.error === "NO_ID" || d.error === "NO_HR" ? "No heart-rate recording for this run." : "Couldn't load heart rate (" + esc(syncWords(String(d.error))) + ")."}</div>`;
-  const step = d.step || 30;
-  const pts = d.hr.map((v, i) => [Math.round(i * step / 60) + "m", v]);
-  const a = Number(avg) || Math.round(d.hr.reduce((x, y) => x + y, 0) / d.hr.length);
-  return `<div class="small muted">Max ${fmt(d.max, "")} bpm · dashed line = average ${fmt(a, "")} bpm · one point every ${step} sec</div>
-    <div class="chart">${seriesChart(pts, {unit: " bpm", colour: "var(--acc)", kind: "line", goal: a, tight: true, rawx: true, px: 4, h: 150, label: "Heart rate over time"})}</div>
-    ${zoneBlock(d)}`;
-}
 // Time in each HR zone: custom zones from Settings if set, else the zones from intervals.icu (d.zones = top bpm of each zone).
 const ZONE_COLS = ["var(--carb)", "var(--fat)", "#E8D36A", "#FFA25C", "var(--over)", "var(--acc)", "var(--acc2)"];
 // Custom zones (Settings) = array of top bpm, ascending. null/invalid = use intervals.icu.
@@ -831,7 +820,7 @@ function zoneBlock(d){
     d = Object.assign({}, d, {zones: zt, zoneTimes: t, zoneSrc: "custom"});
   }
   if (!Array.isArray(d.zones) || !Array.isArray(d.zoneTimes)) {
-    return `<div class="muted small" style="margin-top:8px">${d.zonesError === "NO_ZONES" ? "No zone breakdown from intervals.icu for this run." : d.zonesError ? "Couldn't load zones (" + esc(String(d.zonesError)) + ")." : "Zones not loaded. Hide and reopen heart rate to fetch them."}</div>`;
+    return `<div class="muted small" style="margin-top:8px">${d.zonesError === "NO_ZONES" ? "No zone breakdown from intervals.icu for this run." : d.zonesError ? "Couldn't load zones (" + esc(String(d.zonesError)) + ")." : "Zones not loaded. Open the run again when you have signal."}</div>`;
   }
   const n = Math.min(d.zones.length, d.zoneTimes.length);
   const secs = d.zoneTimes.slice(0, n).map(x => Math.max(0, Number(x) || 0));
@@ -879,20 +868,105 @@ function wireZones(host){
     });
   });
 }
-async function toggleHR(key){
-  if (hrOpen.has(key)){ hrOpen.delete(key); renderTrain(); return; }
-  hrOpen.add(key);
-  if (!HR[key] || HR[key].error){
-    const c = await kvGet("hr:" + key).catch(() => null);
-    if (c && (c.zones || c.zonesError === "NO_ZONES")) { HR[key] = c; noteIcuZones(c); }   // older cached entries have no zones: refetch
-    else {
-      HR[key] = "loading"; renderTrain();
-      const [date, miles] = key.split("|");
-      try { const d = await remote("llGetHRStream", [date, Number(miles)], 120000); HR[key] = d; if (!d.error) await kvSet("hr:" + key, d); noteIcuZones(d); }
-      catch(e){ HR[key] = {error: String(e.message)}; }
+/* ---------- run breakdown (Train > Run) ---------- */
+let rbKey = null; const rbErr = {}, rbBusy = new Set();
+const runKey = r => r[0] + "|" + r[1];
+const mss = x => { x = Math.round(x); return Math.floor(x / 60) + ":" + String(x % 60).padStart(2, "0"); };
+// Works out splits, pace line, drift and time over zone 2 from one run's 30-second heart-rate + distance stream.
+// Distances are scaled to the logged miles, and times to the logged minutes, so everything agrees with the Run Log.
+function runStats(d, miles, mins, cap){
+  const n = Math.min(d.hr.length, d.dist.length), step = d.step || 30;
+  const hr = d.hr.slice(0, n).map(Number), m = d.dist.slice(0, n).map(x => Math.max(0, Number(x) || 0));
+  const tot = m.reduce((a, b) => a + b, 0); if (n < 6 || !tot) return null;
+  const med = m.slice().sort((a, b) => a - b)[Math.floor(n / 2)];
+  // A chunk that covers under half the usual distance is mostly standing still; count only its moving part. The last chunk is usually cut short.
+  let t = m.map((x, i) => i === n - 1 || x < med / 2 ? step * Math.min(1, x / med) : step);
+  const paused = m.slice(1, -1).some(x => x < med / 2);
+  const mi = Number(miles) || tot / 1609.344, f = mi / tot, tSum = t.reduce((a, b) => a + b, 0);
+  const tf = Number(mins) ? mins * 60 / tSum : 1; t = t.map(x => x * tf);
+  const cum = [0]; m.forEach(x => cum.push(cum[cum.length - 1] + x * f));
+  const splits = [];
+  for (let k = 0; k < mi - 0.05; k++){
+    const a = k, b = Math.min(k + 1, mi); let sec = 0, hs = 0, up = 0;
+    for (let i = 0; i < n; i++){
+      const w = cum[i+1] - cum[i], ov = Math.min(b, cum[i+1]) - Math.max(a, cum[i]); if (!(w > 0) || ov <= 0) continue;
+      const sh = ov / w; sec += sh * t[i]; hs += sh * t[i] * hr[i];
+      if (d.elev && i) up += sh * Math.max(0, d.elev[i] - d.elev[i-1]);
     }
+    splits.push({n: b - a < 0.95 ? (b - a).toFixed(1) : String(k + 1), pace: sec / (b - a), hr: hs / sec, up: up * 3.28084});
   }
-  renderTrain();
+  const pace = m.map((_, i) => { if (i >= n - 3 || m[i] < med / 2) return null; let ds = 0, ts = 0; for (let j = Math.max(0, i-2); j <= i+2; j++) if (m[j] >= med / 2){ ds += m[j] * f; ts += t[j]; } return ts / ds; });
+  const h = Math.floor((n - 1) / 2), av = (x, a, b) => x.slice(a, b).reduce((p, q) => p + q, 0) / (b - a);
+  const h1 = av(hr, 0, h), h2 = av(hr, h, n - 1);
+  return {n, hr, cum, mi, splits, pace, paused, h1, h2, drift: ((av(m, 0, h) / h1) / (av(m, h, n - 1) / h2) - 1) * 100,
+    over: cap ? hr.reduce((a, v) => a + (v > cap ? step : 0), 0) / 60 : null, elev: Array.isArray(d.elev) && d.elev.length >= n ? d.elev.slice(0, n).map(x => x * 3.28084) : null};
+}
+function runChart(q, cap){
+  const W = 326, L = 38, X = v => L + v / q.mi * (W - L - 4), mid = i => X((q.cum[i] + q.cum[i+1]) / 2);
+  const pth = (a, y) => { let o = "", on = false; a.forEach((v, i) => { if (v === null || !isFinite(v)) { on = false; return; } o += (on ? "L" : "M") + mid(i).toFixed(1) + " " + y(v).toFixed(1); on = true; }); return o; };
+  const lin = (lo, hi, top, bot) => v => bot - (v - lo) / (hi - lo) * (bot - top);
+  const tx = (y, t) => `<text x="32" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="var(--sub)">${t}</text>`;
+  const hd = (y, c, t) => `<text x="0" y="${y}" font-size="12" font-weight="700" fill="${c}">${t}</text>`;
+  const hLo = Math.min(...q.hr) - 4, hHi = Math.max(...q.hr, cap || 0) + 6, yh = lin(hLo, hHi, 22, 140);
+  const ps = q.pace.filter(v => v !== null), pMid = ps.slice().sort((a, b) => a - b)[Math.floor(ps.length / 2)] || 600;
+  const pLo = Math.min(...ps, pMid - 45), pHi = Math.min(Math.max(...ps, pMid + 45), pMid + 150), yp = v => 176 + (Math.min(v, pHi) - pLo) / (pHi - pLo) * 58;
+  const every = q.elev ? 60 : 0, H = 252 + (every ? 24 + every : 0), axis = H - 18;
+  let s = "", st = q.mi > 14 ? 5 : q.mi > 8 ? 2 : 1;
+  for (let k = 0; k <= q.mi + 0.02; k += st) s += `<path d="M${X(k).toFixed(1)} 18V${axis}" stroke="var(--line)"/><text x="${X(k).toFixed(1)}" y="${H - 4}" text-anchor="middle" font-size="11" fill="var(--sub)">${k}</text>`;
+  s += hd(12, "var(--acc)", "Heart rate") + hd(166, "var(--carb)", "Pace");
+  for (let v = Math.ceil(hLo / 20) * 20 - 10; v < hHi; v += 20) if (v > hLo && (!cap || Math.abs(v - cap) > 9)) s += tx(yh(v), v);
+  if (cap) s += tx(yh(cap), cap) + `<path d="M${L} ${yh(cap).toFixed(1)}H${W - 4}" stroke="var(--ink)" stroke-dasharray="4 4"/>`;
+  const p0 = Math.ceil(pLo / 60) * 60; for (let v = p0; v <= pHi; v += 60) s += tx(yp(v), mss(v));
+  const hp = pth(q.hr, yh);
+  s += `<path d="${hp}" fill="none" stroke="var(--acc)" stroke-width="2.5" stroke-linejoin="round"/>`;
+  if (cap) s += `<clipPath id="rbOver"><rect x="0" y="0" width="${W}" height="${yh(cap).toFixed(1)}"/></clipPath><path d="${hp}" fill="none" stroke="var(--ink)" stroke-width="3" stroke-linejoin="round" clip-path="url(#rbOver)"/>`;
+  s += `<path d="${pth(q.pace, yp)}" fill="none" stroke="var(--carb)" stroke-width="2" stroke-linejoin="round"/>`;
+  if (q.elev){
+    const a = Math.min(...q.elev), b = Math.max(...q.elev, a + 20), ye = lin(a, b, 266, axis), ep = pth(q.elev, ye);
+    s += hd(256, "var(--fat)", "Elevation (ft)") + tx(ye(b), Math.round(b)) + tx(ye(a) - 4, Math.round(a)) + `<path d="${ep}L${mid(q.n-1).toFixed(1)} ${axis}L${mid(0).toFixed(1)} ${axis}Z" fill="var(--fat)" fill-opacity=".2"/><path d="${ep}" fill="none" stroke="var(--fat)" stroke-width="2"/>`;
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block;margin-top:12px" font-family="inherit" role="img" aria-label="Heart rate and pace by mile">${s}</svg>`;
+}
+function runBreakdown(runs){
+  if (!runs.length) return "";
+  const seen = new Set(), uniq = runs.filter(r => !seen.has(runKey(r)) && seen.add(runKey(r)));
+  let r = uniq.find(x => runKey(x) === rbKey); if (!r) { r = uniq[0]; rbKey = runKey(r); }
+  const shown = uniq.slice(0, 10); if (!shown.includes(r)) shown.push(r);
+  const day = (x, o) => new Date(x + "T12:00:00").toLocaleDateString(undefined, o);
+  const chips = `<div id="rbChips" style="display:flex;gap:6px;overflow-x:auto;padding:2px 0 6px;-webkit-overflow-scrolling:touch">${shown.map(x => { const on = runKey(x) === rbKey; return `<button class="chip" data-rb="${esc(runKey(x))}" aria-pressed="${on}" style="flex:0 0 auto;margin:0;min-height:44px${on ? ";background:var(--acc);color:#1A0D16;border-color:var(--acc)" : ""}">${esc(day(x[0], {month:"short", day:"numeric"}))}</button>`; }).join("")}</div>`;
+  const cell = (l, v) => `<div><div class="mk" style="font-size:.78rem;color:var(--sub)">${l}</div><div style="font-family:var(--display);font-weight:700;font-size:1.1rem;white-space:nowrap">${v}</div></div>`;
+  const mins = Number(r[2]), mi = Number(r[1]);
+  const head = `<div class="row" style="justify-content:space-between;align-items:baseline"><div style="font-family:var(--display);font-weight:700;font-size:1.1rem">${esc(day(r[0], {weekday:"short", month:"short", day:"numeric"}))}</div><div class="small muted">${esc(String(r[6] || ""))}</div></div>
+    <div style="display:flex;justify-content:space-between;gap:8px;margin-top:6px">${cell("Miles", fmt(mi, "g"))}${cell("Time", mins ? hhmmss(mins) : "–")}${cell("Pace", mins && mi ? mss(mins * 60 / mi) : "–")}${cell("Avg HR", fmt(Number(r[3]) || null, ""))}${cell("Cadence", fmt(Number(r[4]) || null, ""))}</div>`;
+  const out = b => `<h3 id="rbTop">Run breakdown</h3>${chips}<div class="card" style="margin-top:6px">${head}${b}</div>`;
+  const d = HR[rbKey], e = rbErr[rbKey];
+  if (!hrHasDist(d)) return out(e ? `<div class="muted small" style="margin-top:10px">${e === "NO_ID" || e === "NO_HR" || e === "NO_RUN" ? "No heart-rate recording for this run." : "Couldn't load this run (" + esc(syncWords(String(e))) + "). <button class=\"btn sm ghost\" id=\"rbRetry\">Try again</button>"}</div>` : `<div class="muted small" style="margin-top:10px">Loading this run…</div>`);
+  const z = validZones(profile.hrZones) ? profile.hrZones : validZones(d.zones) ? d.zones : icuZones, cap = validZones(z) ? z[1] : null;
+  const q = runStats(d, mi, mins, cap);
+  if (!q) return out(`<div class="muted small" style="margin-top:10px">No distance recorded for this run, so there are no splits.</div>`) + `<div class="card">${zoneBlock(d)}</div>`;
+  const box = (l, v, s) => `<div class="card" style="margin:0"><div class="small muted">${l}</div><div style="font-family:var(--display);font-weight:800;font-size:1.55rem;line-height:1.25">${v}</div><div class="small muted">${s}</div></div>`;
+  const hs = q.splits.map(x => x.hr), lo = Math.min(...hs) - 12, hi = Math.max(...hs, cap || 0) + 2, g = `display:grid;grid-template-columns:28px 52px minmax(0,1fr) 32px${q.elev ? " 52px" : ""};gap:10px;align-items:center`;
+  return out(runChart(q, cap) + `<div class="small muted" style="margin-top:6px">By mile.${cap ? ` Dashed line is ${cap}, the top of your zone 2.` : ""}</div>`)
+    + `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px">${cap ? box("Time over " + cap, (Math.round(q.over * 10) / 10) + " min", "max " + fmt(Number(d.max), "") + " bpm") : box("Max heart rate", fmt(Number(d.max), ""), "bpm")}${q.paused ? box("Heart rate drift", "–", "You stopped mid-run, so it can't be measured") : box("Heart rate drift", (Math.round(q.drift * 10) / 10).toFixed(1) + "%", Math.round(q.h1) + " first half, " + Math.round(q.h2) + " last")}</div>`
+    + `<div class="card"><h3>Mile splits</h3><div class="small muted" style="${g};padding-bottom:6px"><span>Mile</span><span>Pace</span><span>Avg HR</span><span></span>${q.elev ? "<span style=\"text-align:right\">Climb</span>" : ""}</div>${q.splits.map(x => `<div style="${g};padding:8px 0;border-top:1px solid var(--line);font-size:.92rem"><span class="muted">${x.n}</span><b>${mss(x.pace)}</b><div style="height:8px;border-radius:4px;background:var(--soft)"><div style="width:${Math.max(3, Math.min(100, (x.hr - lo) / (hi - lo) * 100)).toFixed(0)}%;height:8px;border-radius:4px;background:${cap && x.hr > cap ? "var(--ink)" : "var(--acc)"}"></div></div><b style="text-align:right">${Math.round(x.hr)}</b>${q.elev ? `<span class="muted" style="text-align:right">+${Math.round(x.up)} ft</span>` : ""}</div>`).join("")}</div>`
+    + `<div class="card">${zoneBlock(d)}</div>`;
+}
+async function loadBreakdown(){
+  const k = rbKey; if (!k || hrHasDist(HR[k]) || rbErr[k] || rbBusy.has(k)) return;
+  rbBusy.add(k);
+  const d = await loadRunStream(k);
+  rbBusy.delete(k);
+  if (!hrHasDist(HR[k])) rbErr[k] = (d && d.error) || "NO_HR";
+  if (tSec === "run" && rbKey === k) renderTrain();
+}
+function wireBreakdown(host){
+  const pick = (k, up) => { rbKey = k; delete rbErr[k]; renderTrain(); if (up && $("#rbTop")) $("#rbTop").scrollIntoView({block: "start"}); };
+  host.querySelectorAll("[data-rb]").forEach(b => b.onclick = () => pick(b.dataset.rb));
+  host.querySelectorAll("[data-hr]").forEach(b => b.onclick = () => pick(b.dataset.hr, true));
+  const t = $("#rbRetry"); if (t) t.onclick = () => pick(rbKey);
+  const c = $("#rbChips"), on = c && c.querySelector('[aria-pressed="true"]');
+  if (on && (on.offsetLeft < c.scrollLeft + c.offsetLeft || on.offsetLeft + on.offsetWidth > c.scrollLeft + c.offsetLeft + c.clientWidth)) c.scrollLeft = on.offsetLeft - c.offsetLeft - 20;
+  loadBreakdown();
 }
 // Weekly running breakdown (Train tab). Weeks start Monday (weekKey). Miles/time/avg HR come from the Run Log rows;
 // time and miles per HR zone come from each run's heart-rate + distance stream (llGetHRStream), loaded when a week is opened.
@@ -1050,6 +1124,7 @@ function renderTrain(){
         <h3 style="margin:4px 0 6px">${esc(g.am || "Rest")}</h3>
         <div class="muted small">${esc(g.note || "")}</div>
       </div>
+      ${runBreakdown(runs)}
       <h3>Previous runs</h3>
       ${runs.length ? runs.map(r => `<div class="card" style="margin-bottom:8px">
         <div class="row" style="justify-content:space-between;align-items:baseline">
@@ -1063,11 +1138,10 @@ function renderTrain(){
           <div class="macro"><div class="mk">Cadence</div><div class="mv">${fmt(r[4],"")}</div></div>
         </div>
         ${r[5] ? `<div class="muted small" style="margin-top:6px">Zone ${esc(String(r[5]))}</div>` : ""}
-        <button class="btn sm ghost" data-hr="${esc(r[0] + "|" + r[1])}" style="margin-top:8px">${hrOpen.has(r[0] + "|" + r[1]) ? "Hide heart rate" : "Heart rate"}</button>
-        ${hrOpen.has(r[0] + "|" + r[1]) ? `<div style="margin-top:8px">${hrBlock(r[0] + "|" + r[1], r[3])}</div>` : ""}
+        <button class="btn sm ghost" data-hr="${esc(r[0] + "|" + r[1])}" style="margin-top:8px">See breakdown</button>
       </div>`).join("") : `<div class="empty">No runs yet.</div>`}
       ${TD.lastImport ? `<p class="muted small">${esc(TD.lastImport)}</p>` : ""}`;
-    host.querySelectorAll("[data-hr]").forEach(b => b.onclick = () => toggleHR(b.dataset.hr));
+    wireBreakdown(host);
     wireZones(host);
     return;
   }
